@@ -376,6 +376,9 @@ fn base64_decode(text: &str) -> Option<Vec<u8>> {
 
 /// Copies `bundle` to a compressed disk image at `output`, beside a link to Applications, so
 /// installing is the usual drag. The volume is named after the bundle.
+///
+/// The volume's size is set rather than left to `hdiutil`, whose own estimate was too small for the
+/// bundle on macOS 26.7.3. The spare room compresses to almost nothing.
 pub fn dmg(bundle: &Path, output: &Path) -> Result<()> {
 	let name = bundle.file_name().ok_or("bundle path has no file name")?;
 	let volume = Path::new(name).file_stem().ok_or("bundle path has no file name")?;
@@ -384,10 +387,13 @@ pub fn dmg(bundle: &Path, output: &Path) -> Result<()> {
 	fs::create_dir_all(&staging)?;
 	run(Command::new("ditto").arg(bundle).arg(staging.join(name)), "Copying the bundle")?;
 	run(Command::new("ln").arg("-s").arg("/Applications").arg(staging.join("Applications")), "Linking Applications")?;
+	let megabytes = volume_megabytes(content_bytes(&staging)?);
 	run(
 		Command::new("hdiutil")
 			.args(["create", "-format", "UDZO", "-ov", "-volname"])
 			.arg(volume)
+			.arg("-size")
+			.arg(format!("{megabytes}m"))
 			.arg("-srcfolder")
 			.arg(&staging)
 			.arg(output),
@@ -397,9 +403,39 @@ pub fn dmg(bundle: &Path, output: &Path) -> Result<()> {
 	Ok(())
 }
 
+/// The length of every file under `dir`, each rounded up to a 4 KiB block. Links count as a block.
+fn content_bytes(dir: &Path) -> Result<u64> {
+	const BLOCK: u64 = 4096;
+	let mut total = 0;
+	for entry in fs::read_dir(dir)? {
+		let entry = entry?;
+		// Doesn't follow links, so the one to Applications isn't counted as everything in it.
+		let metadata = entry.metadata()?;
+		total += if metadata.is_dir() {
+			BLOCK + content_bytes(&entry.path())?
+		} else {
+			metadata.len().div_ceil(BLOCK).max(1) * BLOCK
+		};
+	}
+	Ok(total)
+}
+
+/// The size of a volume that holds `content` bytes, with half as much again and 64 MB for the file system.
+const fn volume_megabytes(content: u64) -> u64 {
+	const MEGABYTE: u64 = 1024 * 1024;
+	(content + content / 2).div_ceil(MEGABYTE) + 64
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn the_volume_has_room_to_spare() {
+		assert_eq!(volume_megabytes(0), 64);
+		assert_eq!(volume_megabytes(100 * 1024 * 1024), 214);
+		assert_eq!(volume_megabytes(1), 65);
+	}
 
 	#[test]
 	fn decodes_base64() {
